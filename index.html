@@ -1,0 +1,180 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Ann Arbor Streets Quiz</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    html,body,#map { height:100%; margin:0; padding:0; }
+    #ui {
+      position: absolute; left: 10px; top: 10px; z-index: 1000;
+      background: rgba(255,255,255,0.95); padding:10px; border-radius:8px;
+      box-shadow:0 2px 8px rgba(0,0,0,0.2); width:320px;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+    }
+    input[type=text]{ width:100%; padding:6px; margin-top:6px; box-sizing:border-box; }
+    button{ margin-top:6px; padding:6px 8px; }
+    #hint{ color:#444; font-size:0.9em; margin-top:6px; }
+    .small { font-size:0.9em; color:#555; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div id="ui">
+    <div><strong>Ann Arbor Streets Quiz</strong></div>
+    <div class="small">Type the name of the highlighted street. Accepts common abbreviations.</div>
+
+    <div id="score" class="small">Loading streets...</div>
+    <div style="margin-top:8px;">
+      <input id="answer" type="text" placeholder="Enter street name here" autocomplete="off"/>
+      <button id="check">Check</button>
+      <button id="skip">Skip</button>
+      <button id="hintBtn">Hint</button>
+    </div>
+    <div id="hint"></div>
+    <div id="message" class="small"></div>
+    <div style="margin-top:8px;"><button id="restart">Restart</button></div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+  const BBOX = [42.2426, -83.7885, 42.3319, -83.6456];
+
+  const OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
+  const OVERPASS_QUERY = `
+[out:json][timeout:25];
+(
+  way["highway"](${BBOX[0]},${BBOX[1]},${BBOX[2]},${BBOX[3]});
+);
+out geom;
+`;
+
+  const map = L.map('map', {minZoom: 12,maxZoom: 19}).setView([42.28, -83.75], 13);
+  L.rectangle([[BBOX[0], BBOX[1]],[BBOX[2], BBOX[3]]], {color:'#ddd', weight:0, fillOpacity:0}).addTo(map);
+
+  let streetWays = [], uniqueNames = [], currentName = null, currentGroupLayers = [];
+  let score = 0, tries = 0;
+
+  const typeMap = {
+    '\\bst\\.?$':'street', '\\brd\\.?$':'road', '\\bave\\.?$':'avenue', '\\bdr\\.?$':'drive',
+    '\\bblvd\\.?$':'boulevard', '\\bct\\.?$':'court', '\\bln\\.?$':'lane', '\\bterr\\.?$':'terrace',
+    '\\bpkwy\\.?$':'parkway', '\\bpl\\.?$':'place', '\\btrl\\.?$':'trail', '\\bcir\\.?$':'circle',
+    '\\bway\\.?$':'way'
+  };
+  function normalizeName(s){
+    if(!s) return '';
+    s = s.toLowerCase().trim();
+    s = s.replace(/[.,'"]/g,'');
+    for (const pattern in typeMap){
+      s = s.replace(new RegExp(pattern,'i'), ' ' + typeMap[pattern]);
+    }
+    s = s.replace(/\s+/g,' ').trim();
+    return s;
+  }
+  function makeHint(original){
+    if(!original) return '';
+    const words = original.split(/\s+/);
+    return words.map(w => w[0].toUpperCase() + '_'.repeat(Math.max(0, w.length-1))).join(' ');
+  }
+
+  async function loadStreets(){
+    document.getElementById('score').textContent = 'Loading streets from OpenStreetMap...';
+    const res = await fetch(OVERPASS_URL, {method: 'POST', body: OVERPASS_QUERY, headers: { 'Content-Type': 'text/plain' }});
+    const data = await res.json();
+    const ways = data.elements.filter(e => e.type === 'way' && e.geometry);
+    const nameToWays = {};
+    for (const w of ways){
+      const name = w.tags && w.tags.name ? w.tags.name : null;
+      if(!name) continue;
+      const norm = normalizeName(name);
+      if(!norm) continue;
+      const latlngs = w.geometry.map(p => [p.lat, p.lon]);
+      const poly = L.polyline(latlngs, {color:'#888', weight:2, opacity:0.8}).addTo(map);
+      if(!nameToWays[norm]) nameToWays[norm] = {displayNames: new Set(), layers: []};
+      nameToWays[norm].displayNames.add(name);
+      nameToWays[norm].layers.push(poly);
+    }
+    uniqueNames = Object.keys(nameToWays).sort();
+    for (const n of uniqueNames){
+      streetWays.push({normName: n, displayNames: Array.from(nameToWays[n].displayNames), layers: nameToWays[n].layers});
+    }
+    if(streetWays.length){
+      const group = L.featureGroup(streetWays.flatMap(s => s.layers));
+      map.fitBounds(group.getBounds(), {padding:[20,20]});
+    }
+    document.getElementById('score').textContent = `Loaded ${uniqueNames.length} named streets. Score: ${score} / ${tries}`;
+    nextQuestion();
+  }
+
+  function nextQuestion(){
+    clearHighlight();
+    currentGroupLayers = [];
+    if(uniqueNames.length === 0){
+      document.getElementById('message').textContent = 'No streets loaded.';
+      return;
+    }
+    const idx = Math.floor(Math.random()*uniqueNames.length);
+    currentName = uniqueNames[idx];
+    const entry = streetWays.find(s => s.normName === currentName);
+    if(!entry) { nextQuestion(); return; }
+    entry.layers.forEach(l => {l.setStyle({color:'#ff6600', weight:4, opacity:1}); currentGroupLayers.push(l);});
+    const group = L.featureGroup(entry.layers);
+    map.flyToBounds(group.getBounds(), {maxZoom:17, duration:0.8});
+    document.getElementById('hint').textContent = '';
+    document.getElementById('message').textContent = `Name this street.`;
+    updateScore();
+  }
+  function clearHighlight(){
+    streetWays.forEach(s => s.layers.forEach(l => l.setStyle({color:'#888', weight:2, opacity:0.8})));
+  }
+  function updateScore(){
+    document.getElementById('score').textContent = `Score: ${score} / ${tries}`;
+  }
+  function checkAnswer(){
+    const raw = document.getElementById('answer').value;
+    if(!raw.trim()) return;
+    tries++;
+    const guess = normalizeName(raw);
+    const correct = currentName;
+    if(guess === correct || guess.includes(correct) || correct.includes(guess)){
+      score++;
+      currentGroupLayers.forEach(l => l.setStyle({color:'#28a745', weight:5, opacity:1}));
+      document.getElementById('message').textContent = `Correct! "${raw.trim()}"`;
+      document.getElementById('answer').value = '';
+      updateScore();
+      setTimeout(nextQuestion, 900);
+    } else {
+      document.getElementById('message').textContent = `Nope — try again or use Hint / Skip.`;
+      updateScore();
+    }
+  }
+  function skip(){
+    tries++;
+    const entry = streetWays.find(s => s.normName === currentName);
+    const disp = entry ? entry.displayNames.join(' / ') : '(unknown)';
+    currentGroupLayers.forEach(l => l.setStyle({color:'#dc3545', weight:4, opacity:1}));
+    document.getElementById('message').textContent = `Skipped. Correct: ${disp}`;
+    document.getElementById('answer').value = '';
+    updateScore();
+    setTimeout(nextQuestion, 900);
+  }
+  function showHint(){
+    const entry = streetWays.find(s => s.normName === currentName);
+    const display = entry ? entry.displayNames[0] : '';
+    document.getElementById('hint').textContent = 'Hint: ' + makeHint(display);
+  }
+  document.getElementById('check').addEventListener('click', checkAnswer);
+  document.getElementById('answer').addEventListener('keydown', e => { if(e.key === 'Enter') checkAnswer(); });
+  document.getElementById('skip').addEventListener('click', skip);
+  document.getElementById('hintBtn').addEventListener('click', showHint);
+  document.getElementById('restart').addEventListener('click', () => {score = 0; tries = 0; updateScore(); nextQuestion();});
+
+  loadStreets().catch(err => {
+    console.error(err);
+    document.getElementById('score').textContent = 'Failed to load streets: ' + err.message;
+  });
+  </script>
+</body>
+</html>
